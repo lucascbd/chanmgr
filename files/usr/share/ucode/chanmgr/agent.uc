@@ -18,9 +18,9 @@ let nl = require('chanmgr.nl');
 // the list of changes made here survives reboots (a write per change)
 const PERSIST_DIR = getenv('CHANMGR_PERSIST_DIR') ?? '/etc/chanmgr';
 const CHANGES_MAX = 30;
+const RUN_DIR = getenv('CHANMGR_RUN_DIR') ?? '/tmp/chanmgr';
 
 let conn;
-let pending = {};
 
 function bus() {
 	conn ??= ubus.connect();
@@ -134,7 +134,7 @@ function info() {
 	}
 
 	// agent: feature level, lets the controller refuse what an old agent cannot do
-	return { hostname: trim(fs.readfile('/proc/sys/kernel/hostname') ?? ''), agent: 4, radios, down };
+	return { hostname: trim(fs.readfile('/proc/sys/kernel/hostname') ?? ''), agent: 5, radios, down };
 }
 
 // Survey counters of every radio (passive, no off-channel time).
@@ -349,6 +349,28 @@ function do_switch(args) {
 	return { ok: false, errors, freq: s.freq };
 }
 
+// A switch announced to a whole group (nowait) is noted when confirmed; the
+// confirmation may run in another process (a detached job), so the entry is
+// kept in a file.
+function pending_path(radio) {
+	return sprintf('%s/switch-pending-%s.json', RUN_DIR, radio);
+}
+
+function pending_take(radio) {
+	let e;
+
+	try {
+		e = json(fs.readfile(pending_path(radio)) ?? 'null');
+	}
+	catch (err) {
+		e = null;
+	}
+
+	fs.unlink(pending_path(radio));
+
+	return e;
+}
+
 function switch_channel(args) {
 	let before = info().radios[args.radio];
 	let res = do_switch(args);
@@ -358,8 +380,10 @@ function switch_channel(args) {
 	};
 
 	// switches announced to a whole group are noted when confirmed
-	if (args.nowait && res.ok)
-		pending[args.radio] = entry;
+	if (args.nowait && res.ok) {
+		fs.mkdir(RUN_DIR, 0700);
+		fs.writefile(pending_path(args.radio), sprintf('%J', entry));
+	}
 	else
 		note(args.radio, { ...entry, ok: res.ok, msg: join('; ', res.errors ?? (res.error ? [ res.error ] : []))
 			|| ((entry.how == 'csa') ? 'clients followed the switch announcement' : 'radio restarted on the new channel') });
@@ -380,11 +404,77 @@ function confirm(args) {
 	if (ok)
 		persist(args.radio, +args.channel, +(args.width || 0));
 
-	note(args.radio, { ...(pending[args.radio] ?? { to: +args.channel, width: +(args.width || 0) }), ok, how: 'group',
+	note(args.radio, { ...(pending_take(args.radio) ?? { to: +args.channel, width: +(args.width || 0) }), ok, how: 'group',
 		msg: ok ? 'on the new channel together with the group' : 'not on the new channel' });
-	delete pending[args.radio];
 
 	return { ok };
 }
 
-return { info, survey, scan, switch_channel, confirm, verify, persist, current_freq, running_on, mesh_peers, changes, note, clear_changes };
+// Jobs: rpcd serves no other call (LuCI, ubus) while one runs, and uhttpd
+// gives up on a call after 60 s, but a switch that restarts the radio, or a
+// confirmation, waits up to 100 s. Through rpcd they run detached: the call
+// answers { job: true } and the controller polls job() for the result.
+const JOBS = { 'switch': (a) => switch_channel(a), confirm: (a) => confirm(a) };
+
+function job_path(radio) {
+	return sprintf('%s/job-%s.json', RUN_DIR, radio);
+}
+
+function job(radio) {
+	let j;
+
+	try {
+		j = json(fs.readfile(job_path(radio)) ?? 'null');
+	}
+	catch (e) {
+		j = null;
+	}
+
+	if (!j)
+		return { state: 'none' };
+
+	// the background process died, or never started
+	if (j.state == 'running' && ((j.pid && !fs.stat('/proc/' + j.pid)) || (!j.pid && time() - j.ts > 30)))
+		return { ...j, state: 'failed', result: { ok: false, errors: [ 'the agent job stopped without a result' ] } };
+
+	return j;
+}
+
+function job_start(kind, args) {
+	if (!JOBS[kind] || !match(args.radio ?? '', /^[A-Za-z0-9_]+$/))
+		return { ok: false, error: 'invalid job' };
+
+	if (job(args.radio).state == 'running')
+		return { ok: false, error: 'another switch is running on ' + args.radio };
+
+	fs.mkdir(RUN_DIR, 0700);
+	fs.writefile(job_path(args.radio), sprintf('%J', { kind, state: 'running', ts: time() }));
+	system(sprintf('%s agent job %s %s %s >/dev/null 2>&1 </dev/null &',
+		getenv('CHANMGR_BIN') ?? '/usr/sbin/chanmgr', kind, args.radio, shq(sprintf('%J', args))));
+
+	return { job: true };
+}
+
+// The background part of a job (chanmgr agent job <kind> <radio> <json>)
+function job_run(kind, args) {
+	let path = job_path(args.radio);
+
+	fs.mkdir(RUN_DIR, 0700);
+	fs.writefile(path, sprintf('%J', { kind, state: 'running', ts: time(), pid: +fs.readlink('/proc/self') }));
+
+	let result;
+
+	try {
+		result = JOBS[kind](args);
+	}
+	catch (e) {
+		result = { ok: false, errors: [ e.message ] };
+	}
+
+	fs.writefile(path + '.tmp', sprintf('%J', { kind, state: 'done', ts: time(), result }));
+	fs.rename(path + '.tmp', path);
+
+	return result;
+}
+
+return { info, survey, scan, switch_channel, confirm, job, job_start, job_run, verify, persist, current_freq, running_on, mesh_peers, changes, note, clear_changes };

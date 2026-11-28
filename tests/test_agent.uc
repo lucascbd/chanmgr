@@ -83,6 +83,33 @@ return function(t) {
 
 	t.eq(agent.switch_channel({ radio: 'radio9', channel: 36 }).ok, false, 'agent: unknown radio refused');
 
+	// the group entry survives into the confirmation (it may run in a job)
+	reset(5180);
+	set('next', 5745);
+	agent.switch_channel({ radio: 'radio1', channel: 149, width: 20, method: 'reload', nowait: true });
+	agent.confirm({ radio: 'radio1', channel: 149, width: 20, timeout: 2 });
+	t.eq([ agent.changes()[0].from, agent.changes()[0].to, agent.changes()[0].how ], [ 36, 149, 'group' ], 'agent: group switch noted with its origin');
+
+	// jobs: slow calls through rpcd run detached and are polled
+	let rundir = getenv('CHANMGR_RUN_DIR');
+	t.eq(agent.job('radio1').state, 'none', 'job: none yet');
+	t.eq(agent.job_start('format', { radio: 'radio1' }).ok, false, 'job: unknown kind refused');
+	t.eq(agent.job_start('switch', { radio: '../x' }).ok, false, 'job: bad radio name refused');
+
+	reset(5180);
+	set('next', 5745);
+	let res = agent.job_run('switch', { radio: 'radio1', channel: 149, width: 20, method: 'reload' });
+	let jb = agent.job('radio1');
+	t.eq([ res.ok, jb.state, jb.kind, jb.result.ok ], [ true, 'done', 'switch', true ], 'job: result kept for the controller');
+
+	fs.writefile(rundir + '/job-radio1.json', sprintf('%J', { kind: 'confirm', state: 'running', ts: time(), pid: 999999 }));
+	jb = agent.job('radio1');
+	t.eq([ jb.state, jb.result.ok ], [ 'failed', false ], 'job: dead process reported as failed');
+
+	fs.writefile(rundir + '/job-radio1.json', sprintf('%J', { kind: 'confirm', state: 'running', ts: time(), pid: +fs.readlink('/proc/self') }));
+	t.eq(agent.job_start('confirm', { radio: 'radio1' }).ok, false, 'job: one at a time per radio');
+	fs.unlink(rundir + '/job-radio1.json');
+
 	// a radio that is down is reported, not silently dropped
 	reset('down');
 	let inf = agent.info();

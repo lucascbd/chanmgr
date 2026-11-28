@@ -9,7 +9,7 @@ let guard = require('chanmgr.guard');
 let login = require('chanmgr.login');
 
 // kept equal to PKG_VERSION (checked by the tests)
-const VERSION = '1.4.2';
+const VERSION = '1.5.0';
 
 function usage() {
 	warn(
@@ -151,6 +151,12 @@ case 'agent':
 		out(guard.run(a));
 		break;
 	}
+
+	case 'job':
+		// internal: the background part of a switch or confirmation called
+		// through rpcd (chanmgr agent job <kind> <radio> <json arguments>)
+		out(agent.job_run(args[0], { ...json(args[2] ?? '{}'), radio: args[1] }));
+		break;
 
 	case 'recover':
 		out(guard.recover());

@@ -138,4 +138,28 @@ return function(t) {
 	uci.data.chanmgr.ap1.lock = [ 'radio0' ];
 	m = ctl.build_model(ctl.config(), st, scans);
 	t.eq(m.bands['2g'].units[0].locked, 'locked in configuration', 'model: lock option');
+
+	// a slow agent call answered with a job is polled until its result arrives;
+	// polls that fail meanwhile (radio restarting) are retried
+	let polls = 0;
+	let jh = { ap1: { call: (method, args) => {
+		if (method == 'switch')
+			return { data: { job: true } };
+
+		polls++;
+
+		return (polls == 1) ? { error: 'timeout' } : (polls == 2) ? { data: { state: 'running' } }
+			: { data: { state: 'done', result: { ok: true, errors: [] } } };
+	} } };
+	t.eq(ctl.node_result(jh, 'ap1/radio1', 'switch', {}, 5), { ok: true, errors: [] }, 'job: polled until done');
+	t.eq(polls, 3, 'job: polls');
+
+	let bad = { ap1: { call: (m) => ({ data: (m == 'switch') ? { job: true } : { state: 'done', result: { ok: false, error: 'unknown radio: radio1' } } }) } };
+	t.eq(ctl.node_result(bad, 'ap1/radio1', 'switch', {}, 5).errors, [ 'unknown radio: radio1' ], 'job: error reported');
+
+	let old = { ap1: { call: () => ({ data: { ok: false, errors: [ 'CSA failed' ] } }) } };
+	t.eq(ctl.node_result(old, 'ap1/radio1', 'switch', {}, 5), { ok: false, errors: [ 'CSA failed' ] }, 'job: older agent answers at once');
+
+	let never = { ap1: { call: (m) => ({ data: (m == 'switch') ? { job: true } : { state: 'running' } }) } };
+	t.eq(ctl.node_result(never, 'ap1/radio1', 'switch', {}, 0.05).ok, false, 'job: gives up after the timeout');
 };

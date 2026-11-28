@@ -8,7 +8,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=chanmgr
-PKG_VERSION:=1.4.2
+PKG_VERSION:=1.5.0
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=Lucas <lucascbdias@gmail.com>
@@ -43,6 +43,9 @@ define Package/chanmgr/description
   automatic rollback if the mesh does not come back. Several access
   points can be planned jointly from one controller, so they also avoid
   each other. Runs in recommend-only mode by default.
+  An access point managed by a controller on another device is reached
+  through uhttpd's /ubus (uhttpd and uhttpd-mod-ubus, which LuCI brings);
+  the controller itself needs neither.
 endef
 
 define Package/chanmgr/conffiles

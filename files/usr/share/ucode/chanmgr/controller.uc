@@ -266,6 +266,7 @@ function handle(node) {
 			scan: (a) => agent.scan(a.radio),
 			switch: (a) => agent.switch_channel(a),
 			confirm: (a) => agent.confirm(a),
+			job: (a) => agent.job(a.radio),
 			guard_start: (a) => guard.start(a),
 			guard_status: (a) => guard.status(a.radio),
 			guard_confirm: (a) => guard.confirm(a.radio),
@@ -822,6 +823,33 @@ function node_call(handles, rid, method, args, timeout) {
 	return r.error ? { ok: false, errors: [ r.error ] } : r.data;
 }
 
+// A call that waits for the radio: agents since level 5 run it detached
+// when reached through rpcd and answer { job: true }; poll for the result
+// (older agents and the local node answer with it at once). The node may
+// be unreachable for a while (its radio restarts): keep polling.
+function node_result(handles, rid, method, args, timeout) {
+	let r = node_call(handles, rid, method, args, 60);
+
+	if (!r?.job)
+		return r;
+
+	let tick = +(getenv('CHANMGR_JOB_TICK') ?? 2000);
+
+	for (let waited = 0; waited < timeout * 1000; waited += tick) {
+		sleep(tick);
+
+		let j = node_call(handles, rid, 'job', {}, 15);
+
+		if (j?.state == 'done' || j?.state == 'failed') {
+			let res = j.result ?? { ok: false, errors: [ 'the agent job ended without a result' ] };
+
+			return (res.error && !res.errors) ? { ...res, ok: false, errors: [ res.error ] } : res;
+		}
+	}
+
+	return { ok: false, errors: [ sprintf('no result from the agent after %d s', timeout) ] };
+}
+
 // How to switch a radio, or an error when its agent is too old for that.
 function switch_method(cfg, st, rid, to) {
 	let nr = split(rid, '/');
@@ -845,7 +873,7 @@ function switch_one(cfg, st, handles, rid, from, to) {
 	if (m.method == 'guard')
 		return switch_guarded(cfg, st, handles, rid, [ rid ], from, to);
 
-	let res = m.error ? { ok: false, errors: [ m.error ] } : node_call(handles, rid, 'switch', {
+	let res = m.error ? { ok: false, errors: [ m.error ] } : node_result(handles, rid, 'switch', {
 		channel: to.channel, width: to.width, method: m.method,
 		bcn_count: cfg.bcn_count, reload_fallback: cfg.reload_fallback
 	}, 180);
@@ -985,7 +1013,7 @@ function switch_group(cfg, st, handles, u) {
 		let results = {};
 
 		for (let rid in u.radios) {
-			results[rid] = node_call(handles, rid, 'confirm', { channel: to.channel, width: to.width, timeout: 45 }, 90).ok;
+			results[rid] = node_result(handles, rid, 'confirm', { channel: to.channel, width: to.width, timeout: 45 }, 90).ok;
 			ok = ok && results[rid];
 		}
 
@@ -1393,4 +1421,4 @@ function daemon() {
 	}
 }
 
-return { config, dfs_ok, evaluate, apply, sample, discover: do_discover, status, daemon, build_model, switch_group, switch_guarded, due_slot, next_slot, scheduler, daemon_tick, record_chanstats, chanstats_summary, sample_into, clear_history, capacity_model };
+return { config, dfs_ok, node_result, evaluate, apply, sample, discover: do_discover, status, daemon, build_model, switch_group, switch_guarded, due_slot, next_slot, scheduler, daemon_tick, record_chanstats, chanstats_summary, sample_into, clear_history, capacity_model };
